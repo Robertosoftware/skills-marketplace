@@ -1,0 +1,62 @@
+name: validate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a Claude Code release can't change what passes validation overnight.
+  CLAUDE_CODE_VERSION: "2.1.302"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Is the PR author a repo admin?
+        id: author
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          # Fail closed: if the lookup errors, treat the author as a non-admin.
+          perm=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission 2>/dev/null || echo none)
+          echo "permission=$perm"
+          echo "admin=$([ "$perm" = admin ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: PR policy (one plugin per PR, version bumped)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          ADMIN: ${{ steps.author.outputs.admin }}
+        run: |
+          python3 .github/scripts/check_pr.py --base "$BASE" --head "$HEAD" \
+            --changed-out "$RUNNER_TEMP/changed-plugins.txt" \
+            $([ "$ADMIN" = true ] && echo --author-is-admin)
+
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+
+      - name: Install Claude Code
+        if: ${{ !cancelled() }}
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: claude plugin validate
+        if: ${{ !cancelled() }}  # report validation errors even when the policy step failed
+        run: |
+          status=0
+          claude plugin validate --strict . || status=1
+          while read -r plugin; do
+            [ -n "$plugin" ] || continue
+            claude plugin validate --strict "plugins/$plugin" || status=1
+          done < "$RUNNER_TEMP/changed-plugins.txt"
+          exit $status

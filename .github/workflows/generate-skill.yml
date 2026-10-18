@@ -1,0 +1,211 @@
+name: generate-skill
+
+# Reusable workflow. A library repo calls it on `release: published`:
+#
+#   jobs:
+#     skill:
+#       uses: Robertosoftware/skills-marketplace/.github/workflows/generate-skill.yml@main
+#       with:
+#         library: lib-a
+#       secrets:
+#         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+#         MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+#
+# It regenerates plugins/<library>/skills/<library>/SKILL.md from the library's
+# source, stamps the release version into plugin.json, validates, and opens a PR.
+
+on:
+  workflow_call:
+    inputs:
+      library:
+        description: Plugin name in the marketplace; must already exist under plugins/
+        required: true
+        type: string
+      version:
+        description: Version to publish; defaults to the release tag with any leading v removed
+        required: false
+        type: string
+        default: ""
+      marketplace-repo:
+        description: owner/name of the marketplace repository
+        required: false
+        type: string
+        default: Robertosoftware/skills-marketplace
+      model:
+        description: Claude model for generation; empty uses Claude Code's default
+        required: false
+        type: string
+        default: ""
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+      MARKETPLACE_TOKEN:
+        description: Contents + pull-requests write on the marketplace repo
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: "2.1.302"
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve library and version
+        id: meta
+        env:
+          LIBRARY: ${{ inputs.library }}
+          VERSION_INPUT: ${{ inputs.version }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          # Inputs end up in paths and a branch name, so reject anything unexpected.
+          [[ "$LIBRARY" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::bad library name: $LIBRARY"; exit 1; }
+          version="${VERSION_INPUT:-$TAG}"
+          version="${version#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] \
+            || { echo "::error::'$version' is not a semver version (from tag '$TAG')"; exit 1; }
+          echo "library=$LIBRARY" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the library
+        uses: actions/checkout@v4
+        with:
+          path: lib
+          persist-credentials: false
+
+      # Checked out before generation (not after, as a strict reading of the plan
+      # would have it) so the current SKILL.md can seed the new one.
+      - name: Check out the marketplace
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.marketplace-repo }}
+          token: ${{ secrets.MARKETPLACE_TOKEN }}
+          path: marketplace
+
+      - name: Seed output folder with the current skill
+        env:
+          LIBRARY: ${{ steps.meta.outputs.library }}
+        run: |
+          plugin="marketplace/plugins/$LIBRARY"
+          [ -f "$plugin/.claude-plugin/plugin.json" ] || {
+            echo "::error::$plugin is not in the marketplace yet; onboard it first (see the marketplace README)"; exit 1; }
+          mkdir -p "lib/.skill-out/skills/$LIBRARY"
+          if [ -f "$plugin/skills/$LIBRARY/SKILL.md" ]; then
+            cp "$plugin/skills/$LIBRARY/SKILL.md" "lib/.skill-out/skills/$LIBRARY/SKILL.md"
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: Generate SKILL.md
+        working-directory: lib
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LIBRARY: ${{ steps.meta.outputs.library }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          out=".skill-out/skills/$LIBRARY/SKILL.md"
+          prompt=$(cat <<EOF
+          You are documenting the Python library in the current directory ($LIBRARY, release $VERSION)
+          for other Claude sessions that will use it as a dependency.
+
+          Read the repository: README, package metadata, every public module, and the tests
+          (they show real usage). Then write the file $out.
+
+          If $out already exists, it is the skill for the previous release. Use it as a starting
+          point: keep what is still accurate, fix what changed, and drop what was removed.
+
+          The file must start with YAML frontmatter containing exactly:
+            name: $LIBRARY
+            description: one or two sentences saying what the library does and when to use it,
+              written so a model can decide from the description alone whether to load the skill.
+
+          The body, in Markdown, covers:
+            1. Install and import (distribution name vs import name).
+            2. Public API: each public function/class with its signature, what it returns or
+               raises, and a one-line purpose. Public means exported or not underscore-prefixed.
+            3. Usage patterns: short, runnable examples taken from or consistent with the tests.
+            4. Gotchas: edge cases, error behaviour, defaults that surprise, anything the
+               tests pin down that a reader would not guess.
+
+          Describe only what the code actually does; do not invent APIs. Keep it under 400 lines.
+          Write only that one file and do not create any others.
+          EOF
+          )
+          # dontAsk denies anything not allowed below, so the only writable path is the
+          # output folder (Write is governed by Edit(...) path rules).
+          claude -p "$prompt" \
+            ${MODEL:+--model "$MODEL"} \
+            --permission-mode dontAsk \
+            --allowedTools "Read" "Glob" "Grep" "Edit(./.skill-out/**)" \
+            --disallowedTools "Bash" "WebFetch" "WebSearch" "Agent" \
+            --output-format json > "$RUNNER_TEMP/claude-result.json"
+          jq -r '"turns=\(.num_turns) cost_usd=\(.total_cost_usd) is_error=\(.is_error)"' "$RUNNER_TEMP/claude-result.json" || true
+
+          [ -s "$out" ] || { echo "::error::Claude did not write $out"; jq -r .result "$RUNNER_TEMP/claude-result.json"; exit 1; }
+          head -n 1 "$out" | grep -qx -- '---' || { echo "::error::$out has no frontmatter"; exit 1; }
+          grep -qx "name: $LIBRARY" "$out" || { echo "::error::$out frontmatter name is not $LIBRARY"; exit 1; }
+          # Anything written beside the one skill is ignored; say so rather than copy it.
+          extra=$(find .skill-out -type f ! -path "$out")
+          [ -z "$extra" ] || echo "::warning::ignoring extra files: $extra"
+
+      - name: Copy the skill into plugins/<library>/ and stamp the version
+        env:
+          LIBRARY: ${{ steps.meta.outputs.library }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          plugin="marketplace/plugins/$LIBRARY"
+          mkdir -p "$plugin/skills/$LIBRARY"
+          cp "lib/.skill-out/skills/$LIBRARY/SKILL.md" "$plugin/skills/$LIBRARY/SKILL.md"
+          manifest="$plugin/.claude-plugin/plugin.json"
+          jq --arg v "$VERSION" '.version = $v' "$manifest" > "$manifest.tmp" && mv "$manifest.tmp" "$manifest"
+          git -C marketplace status --short
+
+      - name: claude plugin validate
+        working-directory: marketplace
+        env:
+          LIBRARY: ${{ steps.meta.outputs.library }}
+        run: |
+          claude plugin validate --strict .
+          claude plugin validate --strict "plugins/$LIBRARY"
+
+      - name: Open the PR
+        working-directory: marketplace
+        env:
+          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+          REPO: ${{ inputs.marketplace-repo }}
+          LIBRARY: ${{ steps.meta.outputs.library }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          if git diff --quiet; then
+            echo "::notice::No changes for $LIBRARY $VERSION; nothing to open."; exit 0
+          fi
+          branch="skill/$LIBRARY/$VERSION"
+          title="$LIBRARY skill update to $VERSION"
+          git config user.name "skills-bot"
+          git config user.email "skills-bot@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add "plugins/$LIBRARY"
+          git commit -m "$title"
+          # Re-running a release replaces the bot's own branch rather than failing.
+          git push --force -u origin "$branch"
+          if [ -n "$(gh pr list --repo "$REPO" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "::notice::PR for $branch already open; branch updated."
+          else
+            gh pr create --repo "$REPO" --base main --head "$branch" --title "$title" --body "$(cat <<EOF
+          Regenerated \`plugins/$LIBRARY/skills/$LIBRARY/SKILL.md\` from [$SOURCE_REPO]($RELEASE_URL) and set \`version\` to \`$VERSION\`.
+
+          Review the skill content before approving: it was written by \`claude -p\` from the library source.
+          EOF
+          )"
+          fi

@@ -1,0 +1,9 @@
+{
+  "name": "skills-marketplace",
+  "description": "Skills for internal libraries, regenerated from each library's source on release.",
+  "owner": { "name": "AI Engineering" },
+  "plugins": [
+    { "name": "lib-a", "source": "./plugins/lib-a" },
+    { "name": "lib-b", "source": "./plugins/lib-b" }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "extraKnownMarketplaces": {
+    "skills-marketplace": {
+      "source": {
+        "source": "github",
+        "repo": "Robertosoftware/skills-marketplace"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "lib-a@skills-marketplace": true,
+    "lib-b@skills-marketplace": true
+  },
+  "env": {
+    "CLAUDE_CODE_PLUGIN_PREFER_HTTPS": "1"
+  }
+}

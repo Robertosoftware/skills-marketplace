@@ -1,0 +1,8 @@
+# Marketplace-wide files: only admins approve catalog, workflow and policy changes.
+*                     @Robertosoftware
+/.claude-plugin/      @Robertosoftware
+/.github/             @Robertosoftware
+
+# One line per plugin. Add a line here when onboarding a library (see README).
+/plugins/lib-a/       @Robertosoftware
+/plugins/lib-b/       @Robertosoftware
